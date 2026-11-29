@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -141,16 +140,22 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	if cfg.SchemaVersion <= 0 {
 		cfg.SchemaVersion = def.SchemaVersion
 	}
-	if cfg.DebounceSec < 1 || cfg.DebounceSec > 30 {
-		writeError(w, http.StatusBadRequest, "debounce_sec must be between 1 and 30")
+	if cfg.DebounceSec < 1 || cfg.DebounceSec > 60 {
+		writeError(w, http.StatusBadRequest, "debounce_sec must be between 1 and 60")
 		return
 	}
-	if cfg.MaxWaitSec < cfg.DebounceSec || cfg.MaxWaitSec > 60 {
-		writeError(w, http.StatusBadRequest, "max_wait_sec must be >= debounce_sec and <= 60")
+	if cfg.MaxWaitSec < cfg.DebounceSec || cfg.MaxWaitSec > 120 {
+		writeError(w, http.StatusBadRequest, "max_wait_sec must be >= debounce_sec and <= 120")
 		return
 	}
 	if cfg.MaxTrackedIPs < 1000 || cfg.MaxTrackedIPs > 200000 {
 		cfg.MaxTrackedIPs = def.MaxTrackedIPs
+	}
+	if cfg.MaxActiveBans < 100 || cfg.MaxActiveBans > 50000 {
+		cfg.MaxActiveBans = def.MaxActiveBans
+	}
+	if cfg.IPv6BanPrefixBits < 32 || cfg.IPv6BanPrefixBits > 128 {
+		cfg.IPv6BanPrefixBits = def.IPv6BanPrefixBits
 	}
 	if cfg.AuditRetentionDays <= 0 {
 		cfg.AuditRetentionDays = def.AuditRetentionDays
@@ -261,7 +266,14 @@ func decodeIPParam(r *http.Request) (string, bool) {
 	if unescaped, err := url.PathUnescape(raw); err == nil {
 		raw = unescaped
 	}
-	return detector.NormalizeIP(strings.TrimSpace(raw))
+	s := strings.TrimSpace(raw)
+	if ip, ok := detector.NormalizeIP(s); ok {
+		return ip, true
+	}
+	if pref, ok := detector.ParseCIDROrIP(s); ok && pref.Bits() > 0 {
+		return pref.String(), true
+	}
+	return "", false
 }
 
 func (s *Server) handleDeleteBan(w http.ResponseWriter, r *http.Request) {
@@ -316,6 +328,7 @@ func (s *Server) handleExtendBan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.engine.MarkBanned(rec.IP, rec.ExpiresAt)
+	s.enforcer.MarkDirty()
 	sdk.Infof("fail2ban: ban extended by %s", actor)
 	writeJSON(w, http.StatusOK, rec)
 }
@@ -391,7 +404,7 @@ func (s *Server) handleAddWhitelist(w http.ResponseWriter, r *http.Request) {
 	unbannedCount := 0
 	if activeIPs, err := s.store.ListActiveBanIPs(r.Context()); err == nil {
 		for _, ip := range activeIPs {
-			if addr, err := netip.ParseAddr(ip); err == nil && pref.Contains(addr.Unmap()) {
+			if banPref, ok := detector.ParseCIDROrIP(ip); ok && pref.Overlaps(banPref) {
 				if removed, _, err := s.store.RemoveBan(r.Context(), ip, actor, "whitelist_unban", "covered by new whitelist entry"); err == nil && removed {
 					s.engine.MarkUnbanned(ip)
 					unbannedCount++

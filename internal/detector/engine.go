@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -80,6 +81,15 @@ func NewEngine(
 	if globalCfg.MaxTrackedIPs <= 0 {
 		globalCfg.MaxTrackedIPs = 50000
 	}
+	if globalCfg.MaxActiveBans <= 0 {
+		globalCfg.MaxActiveBans = 10000
+	}
+	if globalCfg.IPv6BanPrefixBits < 32 || globalCfg.IPv6BanPrefixBits > 128 {
+		globalCfg.IPv6BanPrefixBits = 64
+	}
+	if st != nil {
+		st.SetMaxActiveBans(globalCfg.MaxActiveBans)
+	}
 
 	e := &Engine{
 		store:       st,
@@ -111,12 +121,30 @@ func (e *Engine) loadInitialState(ctx context.Context) error {
 	for _, def := range defaults {
 		cfg := def
 		if saved, ok := savedJails[def.ID]; ok {
+			migrated := false
 			// Preserve default name/description if omitted in saved JSON.
 			if saved.Name == "" {
 				saved.Name = def.Name
 			}
 			if saved.Description == "" {
 				saved.Description = def.Description
+			}
+			// Upgrade migration from v0.1.0-0.1.5: old releases saved http-auth-bruteforce
+			// enabled on every path (empty PathPrefixes), which risked false positives on
+			// normal 401/403 responses. Disable and scope it to login/auth paths once.
+			if def.ID == JailHTTPAuthBruteforce && saved.SchemaVersion < CurrentJailSchemaVersion && len(saved.PathPrefixes) == 0 {
+				saved.Enabled = false
+				saved.PathPrefixes = append([]string(nil), def.PathPrefixes...)
+				saved.Name = def.Name
+				saved.Description = def.Description
+				saved.SchemaVersion = CurrentJailSchemaVersion
+				migrated = true
+			} else if saved.SchemaVersion < CurrentJailSchemaVersion {
+				saved.SchemaVersion = CurrentJailSchemaVersion
+				migrated = true
+			}
+			if migrated {
+				_ = e.store.SaveJailConfig(ctx, saved)
 			}
 			cfg = saved
 		} else {
@@ -201,7 +229,8 @@ func (e *Engine) processLogEntry(ctx context.Context, entry sdk.LogEntry) {
 	if !ok {
 		return
 	}
-	if e.isProtectedOrBanned(ipStr) {
+	banKey := e.banKeyForIP(ipStr)
+	if e.isProtectedOrBanned(ipStr, banKey) {
 		return
 	}
 
@@ -229,12 +258,12 @@ func (e *Engine) processLogEntry(ctx context.Context, entry sdk.LogEntry) {
 	e.mu.RUnlock()
 
 	for _, cj := range matchedJails {
-		hits := e.window.Record(ipStr, cj.cfg.ID, nowSec, cj.cfg.WindowSec, cj.cfg.DeduplicateURI, uriPath)
+		hits := e.window.Record(banKey, cj.cfg.ID, nowSec, cj.cfg.WindowSec, cj.cfg.DeduplicateURI, uriPath)
 		if hits >= cj.cfg.Threshold {
 			reason := fmt.Sprintf("rule %s threshold reached (%d/%ds)", cj.cfg.ID, hits, cj.cfg.WindowSec)
-			e.triggerBan(ctx, ipStr, cj.cfg.ID, reason, entry.LogPath, hits, cj.cfg.BanDurationSec, nowSec)
-			e.window.Clear(ipStr, cj.cfg.ID)
-			return // IP is now banned; skip remaining jails for this line.
+			e.triggerBan(ctx, banKey, cj.cfg.ID, reason, entry.LogPath, hits, cj.cfg.BanDurationSec, nowSec)
+			e.window.Clear(banKey, cj.cfg.ID)
+			return // IP/prefix is now banned; skip remaining jails for this line.
 		}
 	}
 }
@@ -250,16 +279,20 @@ func (e *Engine) HandleLoginFailed(ctx context.Context, remoteIP string) {
 	}
 
 	ipStr, ok := NormalizeIP(remoteIP)
-	if !ok || e.isProtectedOrBanned(ipStr) {
+	if !ok {
+		return
+	}
+	banKey := e.banKeyForIP(ipStr)
+	if e.isProtectedOrBanned(ipStr, banKey) {
 		return
 	}
 
 	nowSec := store.NowUnix()
-	hits := e.window.Record(ipStr, cj.cfg.ID, nowSec, cj.cfg.WindowSec, false, "")
+	hits := e.window.Record(banKey, cj.cfg.ID, nowSec, cj.cfg.WindowSec, false, "")
 	if hits >= cj.cfg.Threshold {
 		reason := fmt.Sprintf("rule %s threshold reached (%d/%ds)", cj.cfg.ID, hits, cj.cfg.WindowSec)
-		e.triggerBan(ctx, ipStr, cj.cfg.ID, reason, "", hits, cj.cfg.BanDurationSec, nowSec)
-		e.window.Clear(ipStr, cj.cfg.ID)
+		e.triggerBan(ctx, banKey, cj.cfg.ID, reason, "", hits, cj.cfg.BanDurationSec, nowSec)
+		e.window.Clear(banKey, cj.cfg.ID)
 	}
 }
 
@@ -307,9 +340,9 @@ func (e *Engine) triggerBan(ctx context.Context, ip, jailID, reason, logPath str
 	}
 
 	e.MarkBanned(saved.IP, saved.ExpiresAt)
-	// If UpsertBan preserved an existing manual/permanent/longer active ban,
-	// do not inflate counters or trigger duplicate notifications.
-	if ev.ID == 0 {
+	// If UpsertBan preserved an existing manual/permanent/longer active ban
+	// or dropped due to hard active ban cap, do not inflate counters or notify.
+	if ev.ID == 0 || saved.IP == "" {
 		return
 	}
 	e.bansTriggered.Add(1)
@@ -364,50 +397,75 @@ func (e *Engine) checkWaveNotification(ctx context.Context, jailID string, nowSe
 	}
 }
 
-// isProtectedOrBanned returns true if ip is loopback, whitelisted, or currently banned.
-func (e *Engine) isProtectedOrBanned(ipStr string) bool {
+// banKeyForIP maps an IPv6 address to its configured prefix (default /64) so a
+// single client rotating addresses inside an IPv6 /64 produces one aggregated ban.
+func (e *Engine) banKeyForIP(ipStr string) string {
 	addr, err := netip.ParseAddr(ipStr)
-	if err != nil {
+	if err != nil || !addr.IsValid() || addr.Zone() != "" {
+		return ipStr
+	}
+	addr = addr.Unmap()
+	if !addr.Is6() {
+		return addr.String()
+	}
+	e.mu.RLock()
+	bits := e.globalCfg.IPv6BanPrefixBits
+	e.mu.RUnlock()
+	if bits >= 32 && bits < 128 {
+		return netip.PrefixFrom(addr, bits).Masked().String()
+	}
+	return addr.String()
+}
+
+// isProtectedOrBanned returns true if ip/banKey is loopback, link-local, whitelisted, or currently banned.
+func (e *Engine) isProtectedOrBanned(ipStr, banKey string) bool {
+	addr, err := netip.ParseAddr(ipStr)
+	if err != nil || !addr.IsValid() || addr.Zone() != "" {
 		return true
 	}
 	addr = addr.Unmap()
-	if addr.IsLoopback() || addr.IsUnspecified() {
+	if addr.IsLoopback() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() {
 		e.whitelistedSkip.Add(1)
 		return true
 	}
+
+	banPref, _ := ParseCIDROrIP(banKey)
 
 	now := store.NowUnix()
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
 	for _, pref := range e.whitelist {
-		if pref.Contains(addr) {
+		if pref.Contains(addr) || (banPref.IsValid() && pref.Overlaps(banPref)) {
 			e.whitelistedSkip.Add(1)
 			return true
 		}
 	}
-	if exp, ok := e.activeCache[ipStr]; ok {
-		if exp == 0 || exp > now {
+	if exp, ok := e.activeCache[ipStr]; ok && (exp == 0 || exp > now) {
+		return true
+	}
+	if banKey != "" && banKey != ipStr {
+		if exp, ok := e.activeCache[banKey]; ok && (exp == 0 || exp > now) {
 			return true
 		}
 	}
 	return false
 }
 
-// IsWhitelisted checks whether an IP matches built-in loopback or user whitelist CIDRs.
+// IsWhitelisted checks whether an IP or CIDR matches built-in protected ranges or user whitelist CIDRs.
 func (e *Engine) IsWhitelisted(ipStr string) bool {
-	addr, err := netip.ParseAddr(ipStr)
-	if err != nil {
+	pref, ok := ParseCIDROrIP(ipStr)
+	if !ok {
 		return false
 	}
-	addr = addr.Unmap()
-	if addr.IsLoopback() || addr.IsUnspecified() {
+	addr := pref.Addr()
+	if addr.IsLoopback() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() {
 		return true
 	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	for _, pref := range e.whitelist {
-		if pref.Contains(addr) {
+	for _, wl := range e.whitelist {
+		if wl.Overlaps(pref) {
 			return true
 		}
 	}
@@ -486,6 +544,9 @@ func (e *Engine) ListJails() []store.JailConfig {
 
 // UpdateJail compiles, validates, persists, and hot-reloads a jail configuration.
 func (e *Engine) UpdateJail(ctx context.Context, cfg store.JailConfig) (store.JailConfig, error) {
+	if cfg.SchemaVersion < CurrentJailSchemaVersion {
+		cfg.SchemaVersion = CurrentJailSchemaVersion
+	}
 	cj, err := compileJail(cfg)
 	if err != nil {
 		return store.JailConfig{}, err
@@ -514,6 +575,9 @@ func (e *Engine) SetGlobalConfig(cfg store.GlobalConfig) {
 	e.mu.Lock()
 	e.globalCfg = cfg
 	e.mu.Unlock()
+	if e.store != nil && cfg.MaxActiveBans > 0 {
+		e.store.SetMaxActiveBans(cfg.MaxActiveBans)
+	}
 }
 
 // Stats returns live runtime telemetry for the console.
@@ -535,22 +599,36 @@ func (e *Engine) Stats() EngineStats {
 	}
 }
 
-// NormalizeIP parses an IP string, strips IPv4-mapped IPv6 prefix, and returns canonical form.
+// NormalizeIP parses an IP string, rejects zoned IPv6 addresses (e.g. fe80::1%eth0),
+// strips IPv4-mapped IPv6 prefix, and returns canonical form.
 func NormalizeIP(raw string) (string, bool) {
+	if strings.Contains(raw, "%") {
+		return "", false
+	}
 	addr, err := netip.ParseAddr(raw)
-	if err != nil {
+	if err != nil || !addr.IsValid() || addr.Zone() != "" {
 		return "", false
 	}
 	addr = addr.Unmap()
 	return addr.String(), true
 }
 
-// ParseCIDROrIP parses either a single IP or CIDR notation into a normalized netip.Prefix.
+// ParseCIDROrIP parses either a single IP or CIDR notation into a normalized netip.Prefix,
+// rejecting zoned IPv6 addresses.
 func ParseCIDROrIP(raw string) (netip.Prefix, bool) {
+	if strings.Contains(raw, "%") {
+		return netip.Prefix{}, false
+	}
 	if p, err := netip.ParsePrefix(raw); err == nil {
+		if !p.IsValid() || p.Addr().Zone() != "" {
+			return netip.Prefix{}, false
+		}
 		return p.Masked(), true
 	}
 	if addr, err := netip.ParseAddr(raw); err == nil {
+		if !addr.IsValid() || addr.Zone() != "" {
+			return netip.Prefix{}, false
+		}
 		addr = addr.Unmap()
 		return netip.PrefixFrom(addr, addr.BitLen()), true
 	}

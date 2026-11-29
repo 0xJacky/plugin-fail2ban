@@ -3,6 +3,7 @@ package enforcer
 import (
 	"context"
 	"net/netip"
+	"strings"
 
 	sdk "github.com/nginxui/plugin-sdk-go"
 	"github.com/nginxui/plugin-sdk-go/protocol"
@@ -41,25 +42,63 @@ type SnippetHost interface {
 	Notify(ctx context.Context, level, title, content string, details any) error
 }
 
-// FilterSafeBanIPs filters out invalid, loopback, unspecified, and whitelisted IPs
-// to guarantee the plugin can never self-lock the host or admin.
+var protectedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("::/128"),
+	netip.MustParsePrefix("fe80::/10"),
+}
+
+// FilterSafeBanIPs filters out invalid, zoned IPv6, loopback, unspecified,
+// link-local, catch-all (0.0.0.0/0, ::/0), and whitelisted IPs/CIDRs so the
+// plugin can never emit an invalid nginx `deny` directive or self-lock the host.
 func FilterSafeBanIPs(rawIPs []string, whitelist []netip.Prefix) []string {
 	safe := make([]string, 0, len(rawIPs))
 	seen := make(map[string]struct{}, len(rawIPs))
 
 	for _, raw := range rawIPs {
-		addr, err := netip.ParseAddr(raw)
-		if err != nil {
+		s := strings.TrimSpace(raw)
+		if s == "" || strings.Contains(s, "%") {
 			continue
 		}
-		addr = addr.Unmap()
-		if !addr.IsValid() || addr.IsLoopback() || addr.IsUnspecified() {
+
+		var (
+			pref  netip.Prefix
+			canon string
+		)
+		if strings.Contains(s, "/") {
+			p, err := netip.ParsePrefix(s)
+			if err != nil || !p.IsValid() || p.Bits() <= 0 {
+				continue
+			}
+			// Never allow overly broad prefixes (e.g., 0.0.0.0/0 or ::/0).
+			if p.Addr().Is4() && p.Bits() < 8 {
+				continue
+			}
+			if p.Addr().Is6() && p.Bits() < 32 {
+				continue
+			}
+			pref = p.Masked()
+			if pref.IsSingleIP() {
+				canon = pref.Addr().Unmap().String()
+			} else {
+				canon = pref.String()
+			}
+		} else {
+			addr, err := netip.ParseAddr(s)
+			if err != nil || !addr.IsValid() || addr.Zone() != "" {
+				continue
+			}
+			addr = addr.Unmap()
+			pref = netip.PrefixFrom(addr, addr.BitLen())
+			canon = addr.String()
+		}
+
+		if isProtectedPrefix(pref) || overlapsWhitelist(pref, whitelist) {
 			continue
 		}
-		if isWhitelisted(addr, whitelist) {
-			continue
-		}
-		canon := addr.String()
 		if _, dup := seen[canon]; dup {
 			continue
 		}
@@ -69,10 +108,25 @@ func FilterSafeBanIPs(rawIPs []string, whitelist []netip.Prefix) []string {
 	return safe
 }
 
-func isWhitelisted(addr netip.Addr, whitelist []netip.Prefix) bool {
-	for _, pref := range whitelist {
-		// Reject 0.0.0.0/0 or ::/0? Those are fine in whitelist (allow-all), never in deny.
-		if pref.Contains(addr) {
+func isProtectedPrefix(pref netip.Prefix) bool {
+	if !pref.IsValid() || pref.Bits() == 0 {
+		return true
+	}
+	addr := pref.Addr()
+	if addr.IsLoopback() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() {
+		return true
+	}
+	for _, p := range protectedPrefixes {
+		if pref.Overlaps(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func overlapsWhitelist(pref netip.Prefix, whitelist []netip.Prefix) bool {
+	for _, wl := range whitelist {
+		if wl.IsValid() && pref.Overlaps(wl) {
 			return true
 		}
 	}

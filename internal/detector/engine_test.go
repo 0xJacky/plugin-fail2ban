@@ -237,7 +237,7 @@ func TestReloadActiveCacheLoadsOver500Bans(t *testing.T) {
 	if len(eng.activeCache) != totalBans {
 		t.Fatalf("activeCache loaded %d entries, want all %d", len(eng.activeCache), totalBans)
 	}
-	if !eng.isProtectedOrBanned("198.51.2.150") {
+	if !eng.isProtectedOrBanned("198.51.2.150", "198.51.2.150") {
 		t.Fatalf("expected ban #650 to be present in activeCache after restart")
 	}
 }
@@ -351,8 +351,24 @@ func TestAuthBruteforceDisabledByDefaultAndScopedToLoginPaths(t *testing.T) {
 			},
 		})
 	}
-	if eng.isProtectedOrBanned("198.51.100.77") {
+	if eng.isProtectedOrBanned("198.51.100.77", "198.51.100.77") {
 		t.Fatalf("non-login 403 path should not trigger http-auth-bruteforce")
+	}
+
+	// /authors must NOT match /auth/
+	for i := 0; i < 5; i++ {
+		eng.processLogEntry(ctx, sdk.LogEntry{
+			LogPath: "/var/log/nginx/access.log",
+			LogEntry: protocol.LogEntry{
+				RemoteAddr:    "198.51.100.79",
+				Status:        403,
+				RequestMethod: "GET",
+				RequestURI:    "/authors",
+			},
+		})
+	}
+	if eng.isProtectedOrBanned("198.51.100.79", "198.51.100.79") {
+		t.Fatalf("/authors should not match /auth/ prefix")
 	}
 
 	for i := 0; i < 3; i++ {
@@ -366,8 +382,120 @@ func TestAuthBruteforceDisabledByDefaultAndScopedToLoginPaths(t *testing.T) {
 			},
 		})
 	}
-	if !eng.isProtectedOrBanned("198.51.100.78") {
+	if !eng.isProtectedOrBanned("198.51.100.78", "198.51.100.78") {
 		t.Fatalf("expected /login 401 brute-force to trigger ban when enabled")
+	}
+}
+
+func TestUpgradeMigrationDisablesLegacyAuthBruteforce(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ctx := context.Background()
+	// Simulate legacy v0.1.0-0.1.5 saved jail (SchemaVersion 0, Enabled true, empty PathPrefixes).
+	legacy := store.JailConfig{
+		ID:             JailHTTPAuthBruteforce,
+		Name:           "Auth & API Brute Force",
+		Description:    "legacy",
+		Enabled:        true,
+		Threshold:      10,
+		WindowSec:      180,
+		BanDurationSec: 1800,
+		StatusCodes:    []int{401, 403},
+	}
+	if err := st.SaveJailConfig(ctx, legacy); err != nil {
+		t.Fatalf("SaveJailConfig: %v", err)
+	}
+
+	eng, err := NewEngine(st, &mockDirty{}, nil, store.DefaultGlobalConfig())
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	var migrated store.JailConfig
+	for _, j := range eng.ListJails() {
+		if j.ID == JailHTTPAuthBruteforce {
+			migrated = j
+			break
+		}
+	}
+	if migrated.Enabled {
+		t.Fatalf("legacy http-auth-bruteforce should be disabled after upgrade migration")
+	}
+	if migrated.SchemaVersion != CurrentJailSchemaVersion || len(migrated.PathPrefixes) == 0 {
+		t.Fatalf("expected migrated v%d with PathPrefixes, got %+v", CurrentJailSchemaVersion, migrated)
+	}
+}
+
+func TestIPv6AggregationAndActiveBanCapAndZonedRejection(t *testing.T) {
+	if _, ok := NormalizeIP("fe80::1%eth0"); ok {
+		t.Fatalf("NormalizeIP must reject zoned IPv6 address")
+	}
+	if _, ok := ParseCIDROrIP("fe80::1%eth0"); ok {
+		t.Fatalf("ParseCIDROrIP must reject zoned IPv6 address")
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cfg := store.DefaultGlobalConfig()
+	cfg.MaxActiveBans = 3
+	cfg.IPv6BanPrefixBits = 64
+
+	eng, err := NewEngine(st, &mockDirty{}, nil, cfg)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	ctx := context.Background()
+
+	// Rotate different IPv6 addresses inside the same /64 -> should produce ONE /64 ban!
+	for i := 1; i <= 5; i++ {
+		eng.processLogEntry(ctx, sdk.LogEntry{
+			LogPath: "/var/log/nginx/access.log",
+			LogEntry: protocol.LogEntry{
+				RemoteAddr:    fmt.Sprintf("2001:db8:abcd:1234::%x", i),
+				Status:        200,
+				RequestMethod: "GET",
+				RequestURI:    "/",
+				UserAgent:     "sqlmap/1.8",
+			},
+		})
+	}
+	bans, err := st.ListAllActiveBans(ctx)
+	if err != nil {
+		t.Fatalf("ListAllActiveBans: %v", err)
+	}
+	if len(bans) != 1 || bans[0].IP != "2001:db8:abcd:1234::/64" {
+		t.Fatalf("expected single aggregated /64 ban, got %+v", bans)
+	}
+
+	// Trigger 4 more distinct IPv4 bans -> hard cap (3) must keep active_bans <= 3.
+	for ipIdx := 1; ipIdx <= 4; ipIdx++ {
+		for hit := 0; hit < 2; hit++ {
+			eng.processLogEntry(ctx, sdk.LogEntry{
+				LogPath: "/var/log/nginx/access.log",
+				LogEntry: protocol.LogEntry{
+					RemoteAddr:    fmt.Sprintf("198.51.100.%d", ipIdx),
+					Status:        200,
+					RequestMethod: "GET",
+					RequestURI:    "/",
+					UserAgent:     "sqlmap/1.8",
+				},
+			})
+		}
+	}
+	bans, err = st.ListAllActiveBans(ctx)
+	if err != nil {
+		t.Fatalf("ListAllActiveBans after cap: %v", err)
+	}
+	if len(bans) > 3 {
+		t.Fatalf("active bans exceeded hard cap 3: got %d", len(bans))
 	}
 }
 

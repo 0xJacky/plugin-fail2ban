@@ -57,13 +57,21 @@ func TestAPIRESTEndpoints(t *testing.T) {
 		t.Fatalf("POST /bans expected 201, got %d: %s", w.Code, w.Body.String())
 	}
 
-	// 2. Reject banning loopback IP.
+	// 2. Reject banning loopback IP and zoned IPv6 address.
 	body2 := bytes.NewBufferString(`{"ip":"127.0.0.1","reason":"bad","duration_sec":3600}`)
 	req2 := httptest.NewRequest(http.MethodPost, "/bans", body2)
 	w2 := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(w2, req2)
 	if w2.Code != http.StatusConflict {
 		t.Fatalf("POST /bans loopback expected 409, got %d", w2.Code)
+	}
+
+	bodyZoned := bytes.NewBufferString(`{"ip":"fe80::1%eth0","reason":"zoned","duration_sec":3600}`)
+	reqZoned := httptest.NewRequest(http.MethodPost, "/bans", bodyZoned)
+	wZoned := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(wZoned, reqZoned)
+	if wZoned.Code != http.StatusBadRequest {
+		t.Fatalf("POST /bans zoned IPv6 expected 400, got %d", wZoned.Code)
 	}
 
 	// 3. Adding whitelist CIDR covering 203.0.113.55 must auto-unban it.

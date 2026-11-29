@@ -38,6 +38,7 @@ type WhitelistEntry struct {
 
 // JailConfig defines the runtime configuration of a detection jail.
 type JailConfig struct {
+	SchemaVersion    int      `json:"schema_version,omitempty"`
 	ID               string   `json:"id"`
 	Name             string   `json:"name"`
 	Description      string   `json:"description"`
@@ -63,6 +64,8 @@ type GlobalConfig struct {
 	DebounceSec        int      `json:"debounce_sec"`
 	MaxWaitSec         int      `json:"max_wait_sec"`
 	MaxTrackedIPs      int      `json:"max_tracked_ips"`
+	MaxActiveBans      int      `json:"max_active_bans"`
+	IPv6BanPrefixBits  int      `json:"ipv6_ban_prefix_bits"`
 	NotifyWaveCount    int      `json:"notify_wave_count"`
 	NotifyWaveWindowS  int      `json:"notify_wave_window_sec"`
 	AuditRetentionDays int      `json:"audit_retention_days"`
@@ -72,11 +75,13 @@ type GlobalConfig struct {
 // DefaultGlobalConfig returns safe defaults tuned for 128 MiB cgroup v2 limits.
 func DefaultGlobalConfig() GlobalConfig {
 	return GlobalConfig{
-		SchemaVersion:      1,
+		SchemaVersion:      2,
 		Enabled:            true,
-		DebounceSec:        3,
-		MaxWaitSec:         10,
+		DebounceSec:        30,
+		MaxWaitSec:         60,
 		MaxTrackedIPs:      50000,
+		MaxActiveBans:      10000,
+		IPv6BanPrefixBits:  64,
 		NotifyWaveCount:    20,
 		NotifyWaveWindowS:  60,
 		AuditRetentionDays: 30,

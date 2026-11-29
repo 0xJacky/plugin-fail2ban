@@ -12,15 +12,15 @@ Monitor Nginx access logs and admin login failures, automatically block maliciou
   | --- | --- | --- |
   | `http-404-scan` | Detects rapid 404 scanning across distinct paths (ignores static assets) | `15 / 60s` → `1h` |
   | `http-sensitive-probe` | Blocks probes against `/.env`, `/.git/`, `/wp-login.php`, `/phpmyadmin`, etc. | `3 / 5m` → `24h` |
-  | `http-auth-bruteforce` | Blocks repeated `401` / `403` failures on login/auth paths (`/login`, `/auth`, `/api/auth`, etc.; **disabled by default**) | `10 / 3m` → `30m` |
+  | `http-auth-bruteforce` | Blocks repeated `401` / `403` failures on login/auth paths (`/login`, `/auth/`, `/api/auth/`, etc.; **disabled by default**) | `10 / 3m` → `30m` |
   | `http-bad-bot` | Blocks known vulnerability scanners (`sqlmap`, `nikto`, `zgrab`, `nuclei`, etc.) | `2 / 60s` → `24h` |
   | `nginxui-login-guard` | Protects Nginx UI admin login via `auth.login_failed` events | `5 / 10m` → `1h` |
   | `recidive-escalation` | Escalates repeat offenders over a 7-day rolling window | `1h → 24h → 7d` |
 
 - **Two Native Enforcement Modes**:
   1. **Nginx UI Blocklists (`security.blocklist`)** — Add **Fail2ban Active Bans** directly in **Blocklists** without manual Nginx config edits.
-  2. **Real-Time Nginx Snippet (`nginx.snippet`)** — Debounced (3s / 10s max wait) automatic snippet writer with SHA-256 deduplication and auto-sharding under 256 KiB.
-- **Anti-Lockout & Whitelist Protection** — Hardcoded protection for `127.0.0.0/8`, `::1`, `0.0.0.0/0`, `::/0` plus custom admin CIDR whitelists (adding a whitelist CIDR automatically unbans matching active IPs).
+  2. **Real-Time Nginx Snippet (`nginx.snippet`)** — Debounced (30s / 60s max wait) automatic snippet writer with SHA-256 deduplication and auto-sharding under 256 KiB.
+- **Anti-Lockout, IPv6 `/64` Aggregation & Hard Cap** — Hardcoded protection against loopback (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0/8`, `::`), link-local (`169.254.0.0/16`, `fe80::/10`), catch-all prefixes (`0.0.0.0/0`, `::/0`), zoned IPv6 addresses, and custom admin whitelist CIDRs. Automatic IPv6 bans are aggregated to `/64` by default, and active bans are capped at 10,000 entries to prevent unbounded memory/reload churn.
 - **Deep Nginx UI Integration** — Native Plugin Settings Drawer UI (narrow-drawer friendly card layout, Light/Dark theme sync, full `zh_CN` / `en` localization) plus access log **Threat Analysis** view & **Threat Hits (24h)** column.
 - **Low Memory & Crash-Safe** — Bounded 64-shard LRU tracker (`GOMEMLIMIT=100MiB`) and SQLite WAL persistence. Never logs raw client IPs, URLs, or User-Agents to stderr or host logs.
 
@@ -57,7 +57,7 @@ You should also add your proxy/management IP ranges to **Admin Whitelist** in th
    - Add your admin IP / CIDR to the whitelist
 3. Enable enforcement using either method:
    - **Recommended**: Go to **Blocklists** in Nginx UI and add the **Fail2ban Active Bans** source.
-   - **Real-Time Snippet**: Add the following directive to your Nginx `http {}` or target `server {}` block:
+   - **Real-Time Snippet**: Add the following directive to your Nginx `http {}` or target `server {}` block (note: placing it in `http {}` applies to every `server {}` block including Nginx UI if proxied through the same Nginx, so add your admin IP to the whitelist first):
      ```nginx
      include snippets/plugins/io.github.3130585774.fail2ban/fail2ban-bans.conf;
      ```

@@ -27,14 +27,20 @@ func LoadGlobalConfig(ctx context.Context, kv KVClient) GlobalConfig {
 	if cfg.SchemaVersion <= 0 {
 		cfg.SchemaVersion = def.SchemaVersion
 	}
-	if cfg.DebounceSec < 1 || cfg.DebounceSec > 30 {
+	if cfg.DebounceSec < 1 || cfg.DebounceSec > 60 {
 		cfg.DebounceSec = def.DebounceSec
 	}
-	if cfg.MaxWaitSec < cfg.DebounceSec || cfg.MaxWaitSec > 60 {
+	if cfg.MaxWaitSec < cfg.DebounceSec || cfg.MaxWaitSec > 120 {
 		cfg.MaxWaitSec = def.MaxWaitSec
 	}
 	if cfg.MaxTrackedIPs < 1000 || cfg.MaxTrackedIPs > 200000 {
 		cfg.MaxTrackedIPs = def.MaxTrackedIPs
+	}
+	if cfg.MaxActiveBans < 100 || cfg.MaxActiveBans > 50000 {
+		cfg.MaxActiveBans = def.MaxActiveBans
+	}
+	if cfg.IPv6BanPrefixBits < 32 || cfg.IPv6BanPrefixBits > 128 {
+		cfg.IPv6BanPrefixBits = def.IPv6BanPrefixBits
 	}
 	if cfg.AuditRetentionDays <= 0 {
 		cfg.AuditRetentionDays = def.AuditRetentionDays

@@ -18,8 +18,18 @@ const recidiveWindowSec = 7 * 24 * 3600
 
 // Store wraps a crash-safe SQLite WAL database for Fail2ban state.
 type Store struct {
-	db *sql.DB
-	mu sync.Mutex // serializes multi-statement write transactions cleanly
+	db            *sql.DB
+	mu            sync.Mutex // serializes multi-statement write transactions cleanly
+	maxActiveBans int
+}
+
+// SetMaxActiveBans configures the hard cap on active bans for automatic rules.
+func (s *Store) SetMaxActiveBans(n int) {
+	s.mu.Lock()
+	if n > 0 {
+		s.maxActiveBans = n
+	}
+	s.mu.Unlock()
 }
 
 // Open initializes or opens the SQLite database inside dataDir.
@@ -58,7 +68,7 @@ func Open(dbPath string) (*Store, error) {
 		}
 	}
 
-	s := &Store{db: db}
+	s := &Store{db: db, maxActiveBans: 10000}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -175,6 +185,34 @@ func (s *Store) UpsertBan(ctx context.Context, rec BanRecord, recordRecidive boo
 		if err == nil && (existing.ExpiresAt == 0 || existing.ExpiresAt > now) {
 			if existing.Jail == "manual" || existing.ExpiresAt == 0 || (rec.ExpiresAt > 0 && existing.ExpiresAt >= rec.ExpiresAt) {
 				return existing, BanEvent{}, nil
+			}
+		}
+
+		// Enforce hard cap on active bans so memory/snippets stay bounded even under
+		// distributed scans. If full, evict the oldest temporary automatic ban; if all
+		// slots are manual/permanent, drop the new automatic ban.
+		if s.maxActiveBans > 0 && errors.Is(err, sql.ErrNoRows) {
+			var activeCount int
+			if err := tx.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM active_bans WHERE expires_at = 0 OR expires_at > ?`,
+				now,
+			).Scan(&activeCount); err != nil {
+				return rec, BanEvent{}, err
+			}
+			if activeCount >= s.maxActiveBans {
+				var evictIP string
+				evictErr := tx.QueryRowContext(ctx,
+					`SELECT ip FROM active_bans WHERE jail != 'manual' AND expires_at > 0 ORDER BY banned_at ASC LIMIT 1`,
+				).Scan(&evictIP)
+				if errors.Is(evictErr, sql.ErrNoRows) {
+					return BanRecord{}, BanEvent{}, nil
+				}
+				if evictErr != nil {
+					return rec, BanEvent{}, evictErr
+				}
+				if _, err := tx.ExecContext(ctx, `DELETE FROM active_bans WHERE ip = ?`, evictIP); err != nil {
+					return rec, BanEvent{}, err
+				}
 			}
 		}
 

@@ -10,6 +10,8 @@ import (
 )
 
 const (
+	CurrentJailSchemaVersion = 2
+
 	JailHTTP404Scan        = "http-404-scan"
 	JailHTTPSensitiveProbe = "http-sensitive-probe"
 	JailHTTPAuthBruteforce = "http-auth-bruteforce"
@@ -22,6 +24,7 @@ const (
 func DefaultJails() []store.JailConfig {
 	return []store.JailConfig{
 		{
+			SchemaVersion:  CurrentJailSchemaVersion,
 			ID:             JailHTTP404Scan,
 			Name:           "HTTP 404 Path Scanner",
 			Description:    "Detect sequential 404 directory/path enumeration using deduplicated URI paths.",
@@ -37,6 +40,7 @@ func DefaultJails() []store.JailConfig {
 			},
 		},
 		{
+			SchemaVersion:  CurrentJailSchemaVersion,
 			ID:             JailHTTPSensitiveProbe,
 			Name:           "Sensitive Path Probe",
 			Description:    "Block probes targeting high-risk files and admin endpoints (/.env, /.git/, /wp-login.php, /phpmyadmin).",
@@ -61,6 +65,7 @@ func DefaultJails() []store.JailConfig {
 			},
 		},
 		{
+			SchemaVersion:  CurrentJailSchemaVersion,
 			ID:             JailHTTPAuthBruteforce,
 			Name:           "Auth & Login Brute Force",
 			Description:    "Detect repeated 401/403 authentication failures on login/auth paths (disabled by default to avoid false positives).",
@@ -72,15 +77,16 @@ func DefaultJails() []store.JailConfig {
 			PathPrefixes: []string{
 				"/login",
 				"/signin",
-				"/auth",
+				"/auth/",
 				"/api/login",
-				"/api/auth",
+				"/api/auth/",
 				"/admin/login",
 				"/wp-login.php",
-				"/oauth",
+				"/oauth/",
 			},
 		},
 		{
+			SchemaVersion:  CurrentJailSchemaVersion,
 			ID:             JailHTTPBadBot,
 			Name:           "Malicious Scanner User-Agent",
 			Description:    "Block requests carrying known vulnerability scanner User-Agent signatures.",
@@ -93,6 +99,7 @@ func DefaultJails() []store.JailConfig {
 			},
 		},
 		{
+			SchemaVersion:  CurrentJailSchemaVersion,
 			ID:             JailNginxUILoginGuard,
 			Name:           "Nginx UI Login Guard",
 			Description:    "Protect Nginx UI admin panel against credential stuffing via host auth.login_failed events.",
@@ -102,6 +109,7 @@ func DefaultJails() []store.JailConfig {
 			BanDurationSec: 3600, // 1h
 		},
 		{
+			SchemaVersion:    CurrentJailSchemaVersion,
 			ID:               JailRecidiveEscalation,
 			Name:             "Recidive Escalation",
 			Description:      "Escalate ban durations (1h -> 24h -> 7d) for repeat offenders within a 7-day rolling window.",
