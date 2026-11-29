@@ -146,8 +146,10 @@ CREATE TABLE IF NOT EXISTS jail_configs (
 }
 
 // UpsertBan inserts or updates an active ban, increments recidive history, and records an audit event.
-// Returns the stored BanRecord (including updated OffenseCount) and the audit event.
-func (s *Store) UpsertBan(ctx context.Context, rec BanRecord, recordRecidive bool) (BanRecord, BanEvent, error) {
+// Returns the stored BanRecord (including updated OffenseCount), the audit event, and
+// the ban keys evicted from active_bans to stay under the active ban cap; callers
+// must drop evicted keys from any in-memory ban cache.
+func (s *Store) UpsertBan(ctx context.Context, rec BanRecord, recordRecidive bool) (BanRecord, BanEvent, []string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -162,9 +164,11 @@ func (s *Store) UpsertBan(ctx context.Context, rec BanRecord, recordRecidive boo
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return rec, BanEvent{}, err
+		return rec, BanEvent{}, nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	var evicted []string
 
 	// Automatic bans (recordRecidive == true) must never overwrite an active manual
 	// or permanent ban, nor inflate recidive_history for an IP already actively banned.
@@ -180,39 +184,43 @@ func (s *Store) UpsertBan(ctx context.Context, rec BanRecord, recordRecidive boo
 			&existing.ExpiresAt, &existing.CreatedBy,
 		)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return rec, BanEvent{}, err
+			return rec, BanEvent{}, nil, err
 		}
-		if err == nil && (existing.ExpiresAt == 0 || existing.ExpiresAt > now) {
+		existingActive := err == nil && (existing.ExpiresAt == 0 || existing.ExpiresAt > now)
+		if existingActive {
 			if existing.Jail == "manual" || existing.ExpiresAt == 0 || (rec.ExpiresAt > 0 && existing.ExpiresAt >= rec.ExpiresAt) {
-				return existing, BanEvent{}, nil
+				return existing, BanEvent{}, nil, nil
 			}
 		}
 
 		// Enforce hard cap on active bans so memory/snippets stay bounded even under
 		// distributed scans. If full, evict the oldest temporary automatic ban; if all
-		// slots are manual/permanent, drop the new automatic ban.
-		if s.maxActiveBans > 0 && errors.Is(err, sql.ErrNoRows) {
+		// slots are manual/permanent, drop the new automatic ban. Reactivating an
+		// expired row that has not been purged yet also takes a new slot.
+		if s.maxActiveBans > 0 && !existingActive {
 			var activeCount int
 			if err := tx.QueryRowContext(ctx,
 				`SELECT COUNT(*) FROM active_bans WHERE expires_at = 0 OR expires_at > ?`,
 				now,
 			).Scan(&activeCount); err != nil {
-				return rec, BanEvent{}, err
+				return rec, BanEvent{}, nil, err
 			}
 			if activeCount >= s.maxActiveBans {
 				var evictIP string
 				evictErr := tx.QueryRowContext(ctx,
-					`SELECT ip FROM active_bans WHERE jail != 'manual' AND expires_at > 0 ORDER BY banned_at ASC LIMIT 1`,
+					`SELECT ip FROM active_bans WHERE jail != 'manual' AND expires_at > ? ORDER BY banned_at ASC LIMIT 1`,
+					now,
 				).Scan(&evictIP)
 				if errors.Is(evictErr, sql.ErrNoRows) {
-					return BanRecord{}, BanEvent{}, nil
+					return BanRecord{}, BanEvent{}, nil, nil
 				}
 				if evictErr != nil {
-					return rec, BanEvent{}, evictErr
+					return rec, BanEvent{}, nil, evictErr
 				}
 				if _, err := tx.ExecContext(ctx, `DELETE FROM active_bans WHERE ip = ?`, evictIP); err != nil {
-					return rec, BanEvent{}, err
+					return rec, BanEvent{}, nil, err
 				}
+				evicted = append(evicted, evictIP)
 			}
 		}
 
@@ -227,7 +235,7 @@ func (s *Store) UpsertBan(ctx context.Context, rec BanRecord, recordRecidive boo
 		} else if err == nil {
 			rec.OffenseCount = prevCount + 1
 		} else {
-			return rec, BanEvent{}, err
+			return rec, BanEvent{}, nil, err
 		}
 
 		if _, err := tx.ExecContext(ctx,
@@ -239,7 +247,7 @@ func (s *Store) UpsertBan(ctx context.Context, rec BanRecord, recordRecidive boo
 			   expires_at = excluded.expires_at`,
 			rec.IP, rec.OffenseCount, now, now+recidiveWindowSec,
 		); err != nil {
-			return rec, BanEvent{}, err
+			return rec, BanEvent{}, nil, err
 		}
 	} else if rec.OffenseCount <= 0 {
 		rec.OffenseCount = 1
@@ -259,7 +267,7 @@ func (s *Store) UpsertBan(ctx context.Context, rec BanRecord, recordRecidive boo
 		   created_by = excluded.created_by`,
 		rec.IP, rec.Jail, rec.Reason, rec.LogPath, rec.HitCount, rec.OffenseCount, rec.BannedAt, rec.ExpiresAt, rec.CreatedBy,
 	); err != nil {
-		return rec, BanEvent{}, err
+		return rec, BanEvent{}, nil, err
 	}
 
 	var dur int64
@@ -282,14 +290,14 @@ func (s *Store) UpsertBan(ctx context.Context, rec BanRecord, recordRecidive boo
 		ev.IP, ev.Jail, ev.Action, ev.Reason, ev.LogPath, ev.DurationSec, ev.Actor, ev.CreatedAt,
 	)
 	if err != nil {
-		return rec, BanEvent{}, err
+		return rec, BanEvent{}, nil, err
 	}
 	ev.ID, _ = res.LastInsertId()
 
 	if err := tx.Commit(); err != nil {
-		return rec, BanEvent{}, err
+		return rec, BanEvent{}, nil, err
 	}
-	return rec, ev, nil
+	return rec, ev, evicted, nil
 }
 
 // GetOffenseCount returns the active 7-day offense count for an IP.

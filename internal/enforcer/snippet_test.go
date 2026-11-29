@@ -91,7 +91,7 @@ func TestSnippetEnforcerDebounceAndHashDedup(t *testing.T) {
 
 	// Insert 5 bans rapidly and mark dirty each time -> should coalesce into 1 NginxSnippetPut.
 	for i := 1; i <= 5; i++ {
-		_, _, _ = st.UpsertBan(ctx, store.BanRecord{
+		_, _, _, _ = st.UpsertBan(ctx, store.BanRecord{
 			IP:        fmt.Sprintf("203.0.113.%d", i),
 			Jail:      "http-404-scan",
 			BannedAt:  store.NowUnix(),

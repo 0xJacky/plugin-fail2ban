@@ -21,7 +21,7 @@ func TestBlocklistFeedFetch(t *testing.T) {
 	now := time.Now().Unix()
 	ctx := context.Background()
 
-	_, _, err = st.UpsertBan(ctx, store.BanRecord{
+	_, _, _, err = st.UpsertBan(ctx, store.BanRecord{
 		IP:        "203.0.113.10",
 		Jail:      "http-404-scan",
 		Reason:    "404 scan",
@@ -31,7 +31,7 @@ func TestBlocklistFeedFetch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("record ban 1: %v", err)
 	}
-	_, _, err = st.UpsertBan(ctx, store.BanRecord{
+	_, _, _, err = st.UpsertBan(ctx, store.BanRecord{
 		IP:        "2001:db8::42",
 		Jail:      "http-bad-bot",
 		Reason:    "bad bot",
@@ -41,7 +41,7 @@ func TestBlocklistFeedFetch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("record ban 2: %v", err)
 	}
-	_, _, err = st.UpsertBan(ctx, store.BanRecord{
+	_, _, _, err = st.UpsertBan(ctx, store.BanRecord{
 		IP:        "198.51.100.5",
 		Jail:      "http-404-scan",
 		Reason:    "whitelisted",

@@ -218,7 +218,7 @@ func TestReloadActiveCacheLoadsOver500Bans(t *testing.T) {
 	const totalBans = 650
 	for i := 0; i < totalBans; i++ {
 		ip := fmt.Sprintf("198.51.%d.%d", i/250, (i%250)+1)
-		if _, _, err := st.UpsertBan(ctx, store.BanRecord{
+		if _, _, _, err := st.UpsertBan(ctx, store.BanRecord{
 			IP:        ip,
 			Jail:      "manual",
 			Reason:    "bulk seed",
@@ -253,7 +253,7 @@ func TestAutoBanNeverOverwritesManualOrPermanentBan(t *testing.T) {
 	now := time.Now().Unix()
 
 	// Seed a manual permanent ban and a manual temporary ban.
-	if _, _, err := st.UpsertBan(ctx, store.BanRecord{
+	if _, _, _, err := st.UpsertBan(ctx, store.BanRecord{
 		IP:        "203.0.113.100",
 		Jail:      "manual",
 		Reason:    "manual permanent",
@@ -263,7 +263,7 @@ func TestAutoBanNeverOverwritesManualOrPermanentBan(t *testing.T) {
 	}, false); err != nil {
 		t.Fatalf("seed manual permanent: %v", err)
 	}
-	if _, _, err := st.UpsertBan(ctx, store.BanRecord{
+	if _, _, _, err := st.UpsertBan(ctx, store.BanRecord{
 		IP:        "203.0.113.101",
 		Jail:      "manual",
 		Reason:    "manual temp",
@@ -496,6 +496,122 @@ func TestIPv6AggregationAndActiveBanCapAndZonedRejection(t *testing.T) {
 	}
 	if len(bans) > 3 {
 		t.Fatalf("active bans exceeded hard cap 3: got %d", len(bans))
+	}
+
+	// The in-memory cache must follow SQLite: evicted bans are dropped from it too.
+	stored := make(map[string]bool, len(bans))
+	for _, b := range bans {
+		stored[b.IP] = true
+	}
+	eng.mu.RLock()
+	cacheSize := len(eng.activeCache)
+	for key := range eng.activeCache {
+		if !stored[key] {
+			t.Errorf("activeCache still holds evicted ban %q", key)
+		}
+	}
+	eng.mu.RUnlock()
+	if cacheSize > 3 {
+		t.Fatalf("activeCache exceeded hard cap 3: got %d", cacheSize)
+	}
+
+	// Each evicted client is no longer reported banned and can be banned again.
+	clients := map[string]string{"2001:db8:abcd:1234::/64": "2001:db8:abcd:1234::1"}
+	for ipIdx := 1; ipIdx <= 4; ipIdx++ {
+		ip := fmt.Sprintf("198.51.100.%d", ipIdx)
+		clients[ip] = ip
+	}
+	var evictedKey, evictedIP string
+	for key, ip := range clients {
+		if !stored[key] {
+			evictedKey, evictedIP = key, ip
+			break
+		}
+	}
+	if evictedKey == "" {
+		t.Fatalf("expected at least one evicted ban, active bans: %+v", bans)
+	}
+	if eng.isProtectedOrBanned(evictedIP, evictedKey) {
+		t.Fatalf("evicted ban %q is still reported banned by the engine", evictedKey)
+	}
+	for hit := 0; hit < 5; hit++ {
+		eng.processLogEntry(ctx, sdk.LogEntry{
+			LogPath: "/var/log/nginx/access.log",
+			LogEntry: protocol.LogEntry{
+				RemoteAddr:    evictedIP,
+				Status:        200,
+				RequestMethod: "GET",
+				RequestURI:    "/",
+				UserAgent:     "sqlmap/1.8",
+			},
+		})
+	}
+	if !eng.isProtectedOrBanned(evictedIP, evictedKey) {
+		t.Fatalf("evicted client %q was not banned again", evictedKey)
+	}
+	bans, err = st.ListAllActiveBans(ctx)
+	if err != nil {
+		t.Fatalf("ListAllActiveBans after re-ban: %v", err)
+	}
+	rebanned := false
+	for _, b := range bans {
+		rebanned = rebanned || b.IP == evictedKey
+	}
+	if !rebanned || len(bans) > 3 {
+		t.Fatalf("expected %q re-banned within cap 3, got %+v", evictedKey, bans)
+	}
+	eng.mu.RLock()
+	cacheSize = len(eng.activeCache)
+	eng.mu.RUnlock()
+	if cacheSize != len(bans) {
+		t.Fatalf("activeCache has %d entries, want %d to match active bans", cacheSize, len(bans))
+	}
+}
+
+func TestDroppedAutoBanDoesNotMarkEmptyKeyBanned(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ctx := context.Background()
+	now := time.Now().Unix()
+
+	// The only active ban slot is held by a manual permanent ban.
+	if _, _, _, err := st.UpsertBan(ctx, store.BanRecord{
+		IP:        "203.0.113.100",
+		Jail:      "manual",
+		Reason:    "manual permanent",
+		BannedAt:  now,
+		ExpiresAt: 0,
+		CreatedBy: "admin",
+	}, false); err != nil {
+		t.Fatalf("seed manual permanent: %v", err)
+	}
+
+	cfg := store.DefaultGlobalConfig()
+	cfg.MaxActiveBans = 1
+	eng, err := NewEngine(st, &mockDirty{}, nil, cfg)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	eng.triggerBan(ctx, "198.51.100.7", JailHTTP404Scan, "auto scan", "/var/log/nginx/access.log", 15, 3600, now)
+
+	eng.mu.RLock()
+	_, emptyKey := eng.activeCache[""]
+	_, dropped := eng.activeCache["198.51.100.7"]
+	cacheSize := len(eng.activeCache)
+	eng.mu.RUnlock()
+	if emptyKey {
+		t.Fatalf("dropped ban must not mark the empty key as banned")
+	}
+	if dropped || cacheSize != 1 {
+		t.Fatalf("dropped ban must not enter activeCache: size=%d hasDropped=%v", cacheSize, dropped)
+	}
+	if eng.Stats().BansTriggered != 0 {
+		t.Fatalf("BansTriggered = %d, want 0 for a dropped ban", eng.Stats().BansTriggered)
 	}
 }
 

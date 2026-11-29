@@ -236,7 +236,7 @@ func (s *Server) handleCreateBan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	actor := actorFromRequest(r)
-	rec, _, err := s.store.UpsertBan(r.Context(), store.BanRecord{
+	rec, _, evicted, err := s.store.UpsertBan(r.Context(), store.BanRecord{
 		IP:        ipStr,
 		Jail:      "manual",
 		Reason:    reason,
@@ -251,6 +251,9 @@ func (s *Server) handleCreateBan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	for _, key := range evicted {
+		s.engine.MarkUnbanned(key)
+	}
 	s.engine.MarkBanned(rec.IP, rec.ExpiresAt)
 	s.enforcer.MarkDirty()
 	sdk.Infof("fail2ban: manual ban added by %s", actor)

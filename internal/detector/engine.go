@@ -333,16 +333,24 @@ func (e *Engine) triggerBan(ctx context.Context, ip, jailID, reason, logPath str
 		CreatedBy: "system",
 	}
 
-	saved, ev, err := e.store.UpsertBan(ctx, rec, true)
+	saved, ev, evicted, err := e.store.UpsertBan(ctx, rec, true)
 	if err != nil {
 		sdk.Errorf("fail2ban: failed to persist ban for jail %s: %v", jailID, err)
 		return
 	}
+	for _, key := range evicted {
+		e.MarkUnbanned(key)
+	}
+	// UpsertBan dropped the ban because every slot under the hard active ban cap
+	// is taken by manual/permanent bans.
+	if saved.IP == "" {
+		return
+	}
 
 	e.MarkBanned(saved.IP, saved.ExpiresAt)
-	// If UpsertBan preserved an existing manual/permanent/longer active ban
-	// or dropped due to hard active ban cap, do not inflate counters or notify.
-	if ev.ID == 0 || saved.IP == "" {
+	// If UpsertBan preserved an existing manual/permanent/longer active ban,
+	// do not inflate counters or notify.
+	if ev.ID == 0 {
 		return
 	}
 	e.bansTriggered.Add(1)
